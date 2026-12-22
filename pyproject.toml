@@ -1,10 +1,14 @@
+# Funkuino is a Rust program. This wraps it in a wheel, because `pipx install
+# funkuino` is the one command that works alike on every system. The wheel holds
+# the binary, no Python code.
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
 
 [project]
 name = "funkuino"
-version = "0.5.0"
+# From Cargo.toml.
+dynamic = ["version"]
 description = "Manage an ESPuino kids' audio player: library mirroring, printable RFID cards, and a local web dashboard"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,47 +22,16 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
-    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
     "Topic :: Multimedia :: Sound/Audio",
 ]
-# Read from requirements.txt by hatch_build.py — see there for why the list has
-# to live in exactly one file.
-dynamic = ["dependencies"]
+# Does the downloading. It lands next to our binary, where ytdlp.rs looks first.
+dependencies = ["yt-dlp>=2026.7"]
 
 [project.urls]
 Homepage = "https://github.com/sadilek/Funkuino"
 Source = "https://github.com/sadilek/Funkuino"
 
-# One console script, not one per command: `funkuino <command>` is the spelling
-# the Studio agent's permission patterns match (scripts/cli.py explains why).
-[project.scripts]
-funkuino = "funkuino.cli:main"
-
-[tool.hatch.metadata.hooks.custom]
-path = "hatch_build.py"
-
-# EVERY pattern is anchored with a leading slash. Hatchling matches
-# gitignore-style, so an unanchored "scripts" or "README.md" matches at ANY
-# depth — which pulled a sibling checkout's private/scripts/ and
-# private/README.md into the sdist. A publish is irreversible, so the packaging
-# patterns say exactly which paths, from the top.
-#
-# The modules live in scripts/ and import each other flatly; the wheel installs
-# that directory as the package `funkuino`. See scripts/__init__.py for why the
-# flat import style survives the rename.
-[tool.hatch.build.targets.wheel]
-only-include = ["/scripts"]
-sources = { "scripts" = "funkuino" }
-exclude = ["/private"]
-
-# The agent is handed the project's CLAUDE.md as knowledge. A checkout and the
-# macOS bundle have it above the code; in site-packages there is no "above", so
-# the wheel carries a copy inside the package (espuino.knowledge_file()).
-[tool.hatch.build.targets.wheel.force-include]
-"CLAUDE.md" = "funkuino/CLAUDE.md"
-
-[tool.hatch.build.targets.sdist]
-only-include = ["/scripts", "/bin", "/sync", "/download", "/prepare", "/covers",
-                "/cards", "/studio", "/requirements.txt", "/hatch_build.py",
-                "/CLAUDE.md", "/README.md", "/LICENSE"]
-exclude = ["/private"]
+[tool.maturin]
+bindings = "bin"
+strip = true

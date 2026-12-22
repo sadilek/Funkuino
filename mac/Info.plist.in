@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The Makefile fills in the @…@. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>@NAME@</string>
+    <key>CFBundleDisplayName</key>
+    <string>@NAME@</string>
+    <key>CFBundleIdentifier</key>
+    <string>@BUNDLE_ID@</string>
+    <key>CFBundleExecutable</key>
+    <string>@NAME@</string>
+    <key>CFBundleIconFile</key>
+    <string>@NAME@.icns</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>@MIN_MACOS@</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+
+    <!-- The app talks to 127.0.0.1 (its own server) and to the ESPuino on the
+         LAN over plain HTTP; both need an ATS exception. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Funkuino spricht mit deinem ESPuino im lokalen Netzwerk.</string>
+
+    <!-- Shown when the chosen data folder sits in a protected location. Without
+         these the prompt looks like a crash. -->
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Zugriff auf deinen Datenordner, wenn du ihn in „Dokumente“ legst.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Zugriff auf deinen Datenordner, wenn du ihn auf den Schreibtisch legst.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Zugriff auf deinen Datenordner, wenn du ihn in „Downloads“ legst.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Zugriff auf deine Mediathek, wenn sie auf einer externen Platte liegt.</string>
+</dict>
+</plist>

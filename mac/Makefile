@@ -1,7 +1,7 @@
 # Build Funkuino.app.
 #
 # Deliberately a Makefile and not an .xcodeproj: the app is one Swift file
-# around the existing Python server, and a bundle is just a directory. This
+# around the `funkuino` program, and a bundle is just a directory. This
 # keeps the build readable, diffable and runnable from a terminal — and the
 # signing/notarisation steps stay visible instead of hiding in project settings.
 #
@@ -21,9 +21,9 @@ ARCH        := $(shell uname -m)
 
 HERE        := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 CODE_ROOT   := $(patsubst %/,%,$(dir $(patsubst %/,%,$(HERE))))
-# One version for the app and the Python package — pyproject.toml owns it, so a
-# release cannot ship a DMG and a wheel that disagree about what they are.
-VERSION     := $(shell sed -n 's/^version = "\(.*\)"/\1/p' $(CODE_ROOT)/pyproject.toml | head -1)
+# One version for the app and the wheel — Cargo.toml owns it, so a release cannot
+# ship a DMG and a wheel that disagree about what they are.
+VERSION     := $(shell sed -n 's/^version = "\(.*\)"/\1/p' $(CODE_ROOT)/Cargo.toml | head -1)
 BUILD       := $(HERE)build
 APP         := $(BUILD)/$(APP_NAME).app
 # The bundle is a directory, and a directory's mtime does not move when files
@@ -31,67 +31,67 @@ APP         := $(BUILD)/$(APP_NAME).app
 # unnoticed. Depend on a stamp file instead.
 STAMP       := $(BUILD)/.app.stamp
 CONTENTS    := $(APP)/Contents
-# The architecture is in the name: the bundle carries a single-arch Python, so
-# an Intel build is a separate file rather than a replacement.
+# The architecture is in the name: an Intel build is a separate file rather than
+# a replacement.
 DMG         := $(BUILD)/$(APP_NAME)-$(VERSION)-$(ARCH).dmg
 
 SOURCES     := $(wildcard $(HERE)$(APP_NAME)/*.swift)
-RUNTIME     := $(BUILD)/runtime
+PROGRAM     := $(CODE_ROOT)/target/release/funkuino
 FFMPEG      := $(BUILD)/ffmpeg
-# What the app carries of this project: the dispatcher, the scripts, and the
-# instructions the embedded agent loads (its working directory is the user's
-# data folder, which has no CLAUDE.md of its own).
-CODE        := bin scripts requirements.txt CLAUDE.md
+YTDLP       := $(BUILD)/yt-dlp
 ICON        := $(HERE)$(APP_NAME).icns
-PYTHON      := $(CODE_ROOT)/.venv/bin/python
+CARGO       := $(shell command -v cargo || echo $(HOME)/.cargo/bin/cargo)
 
 DEV_ID         ?=
 NOTARY_PROFILE ?=
 
-.PHONY: all clean distclean run sign notarize dmg icon runtime ffmpeg release
+.PHONY: all clean distclean run sign notarize dmg icon program ffmpeg yt-dlp release
 
 all: $(STAMP)
 
-$(ICON): $(HERE)icon.py
-	$(PYTHON) $(HERE)icon.py
+$(ICON): $(CODE_ROOT)/dev/src/icon.rs
+	cd "$(CODE_ROOT)" && $(CARGO) run -q -p funkuino-dev -- icon "$(ICON)"
 
 icon: $(ICON)
 
-# ~150 MB: a pinned CPython plus this project's dependencies, so the app needs
-# neither Homebrew nor a venv. Built once and kept — `make clean` leaves it.
-$(RUNTIME):
-	python3 $(HERE)runtime.py --out "$(RUNTIME)"
+# Cargo knows whether anything changed; the file's time then tells make.
+program:
+	cd "$(CODE_ROOT)" && MACOSX_DEPLOYMENT_TARGET=$(MIN_MACOS) $(CARGO) build --release
 
-runtime: $(RUNTIME)
+$(PROGRAM): program ;
+
+# Pinned and kept — `make clean` leaves it.
+$(YTDLP): $(HERE)ytdlp.sh
+	rm -rf "$(YTDLP)"
+	$(HERE)ytdlp.sh "$(YTDLP)"
+
+yt-dlp: $(YTDLP)
 
 # ~8 MB, built from source: there is no official macOS binary, and Homebrew's is
-# dynamically linked against 25 libraries and GPL-configured. See mac/ffmpeg.py.
+# dynamically linked against 25 libraries and GPL-configured. See mac/ffmpeg.sh.
 $(FFMPEG):
-	python3 $(HERE)ffmpeg.py --out "$(FFMPEG)"
+	$(HERE)ffmpeg.sh "$(FFMPEG)"
 
 ffmpeg: $(FFMPEG)
 
-# One architecture, not universal: the embedded Python is single-architecture
-# (pip has to run the interpreter it installs into), so a universal shell would
-# only mean an Intel Mac launches the app and then fails at the first Python
-# call. Refusing to launch is the better failure. An Intel build is the same
-# `make release` run on an Intel Mac.
-$(STAMP): $(SOURCES) $(ICON) $(RUNTIME) $(FFMPEG) $(MAKEFILE_LIST)
+# One architecture, not universal, because ffmpeg is built for this machine. An
+# Intel build is the same `make release` run on an Intel Mac.
+#
+# Everything we start sits in Resources/bin, which the shell puts first on PATH:
+# funkuino, ffmpeg, ffprobe, and yt-dlp with its _internal folder.
+$(STAMP): $(SOURCES) $(ICON) $(PROGRAM) $(FFMPEG) $(YTDLP) $(HERE)Info.plist.in $(MAKEFILE_LIST)
 	rm -rf "$(APP)"
 	mkdir -p "$(CONTENTS)/MacOS" "$(CONTENTS)/Resources"
 	swiftc -O -parse-as-library -target $(ARCH)-apple-macos$(MIN_MACOS) \
 	    -o "$(CONTENTS)/MacOS/$(APP_NAME)" $(SOURCES)
 	cp "$(ICON)" "$(CONTENTS)/Resources/$(APP_NAME).icns"
-	mkdir -p "$(CONTENTS)/Resources/code"
-	cd "$(CODE_ROOT)" && rsync -a --delete --exclude '__pycache__' \
-	    $(CODE) "$(CONTENTS)/Resources/code/"
-	rsync -a --delete "$(RUNTIME)/" "$(CONTENTS)/Resources/code/runtime/"
-	rsync -a --delete "$(FFMPEG)/" "$(CONTENTS)/Resources/ffmpeg/"
-	$(PYTHON) "$(HERE)plist.py" \
-	    --out "$(CONTENTS)/Info.plist" \
-	    --name "$(APP_NAME)" --bundle-id "$(BUNDLE_ID)" \
-	    --version "$(VERSION)" --min-macos "$(MIN_MACOS)" \
-	    --code-root "$(CODE_ROOT)"
+	mkdir "$(CONTENTS)/Resources/bin"
+	cp "$(PROGRAM)" "$(FFMPEG)/ffmpeg" "$(FFMPEG)/ffprobe" "$(CONTENTS)/Resources/bin/"
+	cp -R "$(YTDLP)/" "$(CONTENTS)/Resources/bin/"
+	sed -e 's/@NAME@/$(APP_NAME)/; s/@BUNDLE_ID@/$(BUNDLE_ID)/' \
+	    -e 's/@VERSION@/$(VERSION)/; s/@MIN_MACOS@/$(MIN_MACOS)/' \
+	    "$(HERE)Info.plist.in" > "$(CONTENTS)/Info.plist"
+	plutil -lint -s "$(CONTENTS)/Info.plist"
 	@touch "$(STAMP)"
 	@echo "built $(APP)"
 
@@ -99,11 +99,11 @@ run: $(STAMP)
 	open "$(APP)"
 
 # Every embedded binary needs its own signature, inside-out, before the bundle
-# itself — this is where a bundle with a Python runtime and ffmpeg will bite.
+# itself.
 sign: $(STAMP)
 	@test -n "$(DEV_ID)" || { echo "DEV_ID is not set"; exit 1; }
-	# Batched, not one codesign per file: the embedded runtime has hundreds of
-	# .so files and every invocation costs a timestamp round-trip to Apple.
+	# Batched, not one codesign per file: yt-dlp brings dozens of .so files and
+	# every invocation costs a timestamp round-trip to Apple.
 	find "$(CONTENTS)" \( -name '*.dylib' -o -name '*.so' -o -perm -111 -type f \) \
 	    ! -path "$(CONTENTS)/MacOS/$(APP_NAME)" -print0 \
 	  | xargs -0 codesign --force --timestamp --options runtime --sign "$(DEV_ID)"
@@ -144,8 +144,8 @@ release: notarize
 	@echo
 	@echo "Ready to hand out: $(DMG)"
 
-# Keeps the runtime and ffmpeg: rebuilding those means downloads and a
-# from-source build.
+# Keeps ffmpeg and yt-dlp: rebuilding those means downloads and a from-source
+# build.
 clean:
 	rm -rf "$(APP)" "$(STAMP)" "$(BUILD)"/*.dmg "$(BUILD)"/*.zip "$(ICON)"
 

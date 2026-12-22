@@ -7,7 +7,7 @@
          is also why distribution is a notarised DMG, not the App Store. -->
 
     <!-- The hardened runtime is required for notarisation; these are the
-         exceptions an embedded Python runtime needs. -->
+         exceptions the embedded yt-dlp, a Python program, needs. -->
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>

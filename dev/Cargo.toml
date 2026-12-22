@@ -1,0 +1,24 @@
+[package]
+name = "funkuino-dev"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Checkout-only tools: a simulated ESPuino, a demo library, headless screenshots"
+
+[lib]
+name = "funkuino_dev"
+
+[[bin]]
+name = "funkuino-dev"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tungstenite = "0.28"
+unicode-normalization = "0.1"
+ureq = { version = "3", features = ["json"] }

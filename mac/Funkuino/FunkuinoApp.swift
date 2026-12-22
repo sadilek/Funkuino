@@ -1,13 +1,10 @@
 // Funkuino.app — a thin native shell around the existing Studio web app.
 //
-// The design point: Studio stays a Python aiohttp server. This app starts it as
-// a child process on a free localhost port, waits for it to answer, and shows it
-// in a WKWebView. Nothing of the app's logic lives here, so the shell can be
-// replaced or dropped without touching the tool.
-//
-// Skeleton stage: the server is the one from the checkout this was built from
-// (baked in as FUNKUINO_CODE_ROOT). A release build will carry its own Python
-// runtime inside the bundle instead.
+// The design point: Studio stays a separate program, the same `funkuino` binary
+// every other system runs. This app starts it as a child process on a free
+// localhost port, waits for it to answer, and shows it in a WKWebView. Nothing of
+// the app's logic lives here, so the shell can be replaced or dropped without
+// touching the tool.
 
 import SwiftUI
 import WebKit
@@ -15,6 +12,7 @@ import WebKit
 // MARK: - Server child process
 
 /// Owns the Studio server process for the lifetime of the app.
+@MainActor
 final class StudioServer: ObservableObject {
     enum State: Equatable {
         case starting
@@ -25,29 +23,26 @@ final class StudioServer: ObservableObject {
     @Published private(set) var state: State = .starting
 
     private var process: Process?
-    private let codeRoot: URL
+    /// Waits for the current process to answer.
+    private var waiting: Task<Void, Never>?
+    private let program: URL
     /// The child's own output. Without it a failing server is a silent 30 s
     /// wait ending in "no answer", while the reason sat on its stderr.
     private var output: [String] = []
 
     init() {
-        // The shipped code lives in the bundle, next to its own Python runtime.
-        // FUNKUINO_CODE_ROOT overrides it for development against a checkout;
-        // the baked path is the last resort for an unpackaged debug build.
-        let bundled = Bundle.main.resourceURL?.appendingPathComponent("code")
-        let baked = Bundle.main.object(forInfoDictionaryKey: "FunkuinoCodeRoot") as? String
-        if let override = ProcessInfo.processInfo.environment["FUNKUINO_CODE_ROOT"] {
-            codeRoot = URL(fileURLWithPath: override)
-        } else if let bundled,
-                  FileManager.default.fileExists(atPath: bundled.path) {
-            codeRoot = bundled
+        // FUNKUINO_PROGRAM points the shell at another build, for development.
+        if let override = ProcessInfo.processInfo.environment["FUNKUINO_PROGRAM"] {
+            program = URL(fileURLWithPath: override)
         } else {
-            codeRoot = URL(fileURLWithPath: baked ?? "")
+            program = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/bin/funkuino")
         }
     }
 
     func start(config: AppConfig, configDir: URL) {
         guard process == nil else { return }
+        state = .starting
+        output = []
         let port: UInt16
         do {
             port = try Self.freePort()
@@ -56,14 +51,13 @@ final class StudioServer: ObservableObject {
             return
         }
 
-        let dispatcher = codeRoot.appendingPathComponent("bin/funkuino")
-        if let problem = Self.checkPrerequisites(codeRoot: codeRoot, config: config) {
+        if let problem = Self.checkPrerequisites(program: program, config: config) {
             state = .failed(problem)
             return
         }
 
         let proc = Process()
-        proc.executableURL = dispatcher
+        proc.executableURL = program
         // No --host: Studio reads the device from config.json, and a start
         // parameter would pin it for the whole run, so a change made in
         // Studio's settings dialog could not take effect.
@@ -72,7 +66,7 @@ final class StudioServer: ObservableObject {
         // first — a Homebrew one may be any build with any feature set — then
         // the usual locations, so a machine without the bundled copy still works.
         var env = ProcessInfo.processInfo.environment
-        let bundledTools = Bundle.main.resourceURL?.appendingPathComponent("ffmpeg").path
+        let bundledTools = Bundle.main.resourceURL?.appendingPathComponent("bin").path
         env["PATH"] = [bundledTools, "/opt/homebrew/bin", "/usr/local/bin",
                        env["PATH"] ?? "/usr/bin:/bin"]
             .compactMap { $0 }.joined(separator: ":")
@@ -91,9 +85,16 @@ final class StudioServer: ObservableObject {
         proc.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
-            guard !chunk.isEmpty, let text = String(data: chunk, encoding: .utf8) else { return }
+            guard !chunk.isEmpty else {
+                // The server is gone. Left in place, the handler would be
+                // called for the end of the file again and again.
+                handle.readabilityHandler = nil
+                return
+            }
+            // A chunk may end within an umlaut; that must not cost the rest.
+            let text = String(decoding: chunk, as: UTF8.self)
             Task { @MainActor in
-                self?.append(text)
+                self?.append(text, from: proc)
             }
         }
 
@@ -106,34 +107,34 @@ final class StudioServer: ObservableObject {
         process = proc
 
         let url = URL(string: "http://127.0.0.1:\(port)/")!
-        Task { await waitUntilAnswering(url) }
+        waiting = Task { await waitUntilAnswering(url, proc) }
     }
 
     /// Poll until the server answers — it needs a moment to scan the library.
-    private func waitUntilAnswering(_ url: URL) async {
+    /// Says nothing once `stop()` was called: by then another server may run.
+    private func waitUntilAnswering(_ url: URL, _ proc: Process) async {
         let deadline = Date().addingTimeInterval(30)
         while Date() < deadline {
-            if process?.isRunning == false {
-                await MainActor.run {
-                    state = .failed(describe("Der Server hat sich beendet."))
-                }
+            if !proc.isRunning {
+                state = .failed(describe("Der Server hat sich beendet."))
                 return
             }
             var request = URLRequest(url: url)
             request.timeoutInterval = 2
-            if let (_, response) = try? await URLSession.shared.data(for: request),
-               (response as? HTTPURLResponse)?.statusCode == 200 {
-                await MainActor.run { state = .running(url) }
+            let answer = try? await URLSession.shared.data(for: request)
+            if Task.isCancelled { return }
+            if (answer?.1 as? HTTPURLResponse)?.statusCode == 200 {
+                state = .running(url)
                 return
             }
             try? await Task.sleep(for: .milliseconds(250))
+            if Task.isCancelled { return }
         }
-        await MainActor.run {
-            state = .failed(describe("Der Server antwortet nicht."))
-        }
+        state = .failed(describe("Der Server antwortet nicht."))
     }
 
-    private func append(_ text: String) {
+    private func append(_ text: String, from proc: Process) {
+        guard proc === process else { return }
         output.append(contentsOf: text.split(separator: "\n").map(String.init))
         if output.count > 40 { output.removeFirst(output.count - 40) }
     }
@@ -146,19 +147,10 @@ final class StudioServer: ObservableObject {
 
     /// Everything that must be in place before starting is worth its own
     /// message: "no answer" after 30 seconds is not a diagnosis.
-    static func checkPrerequisites(codeRoot: URL, config: AppConfig) -> String? {
+    static func checkPrerequisites(program: URL, config: AppConfig) -> String? {
         let fm = FileManager.default
-        let dispatcher = codeRoot.appendingPathComponent("bin/funkuino")
-        guard fm.isExecutableFile(atPath: dispatcher.path) else {
-            return "Das Programm ist unvollständig: bin/funkuino fehlt unter "
-                 + codeRoot.path + "."
-        }
-        let interpreter = codeRoot.appendingPathComponent("runtime/bin/python3")
-        let venv = codeRoot.appendingPathComponent(".venv/bin/python")
-        guard fm.isExecutableFile(atPath: interpreter.path)
-                || fm.isExecutableFile(atPath: venv.path) else {
-            return "Das Programm ist unvollständig: die Python-Laufzeit fehlt im "
-                 + "Programmpaket."
+        guard fm.isExecutableFile(atPath: program.path) else {
+            return "Das Programm ist unvollständig: \(program.path) fehlt."
         }
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: config.dataDir, isDirectory: &isDir), isDir.boolValue else {
@@ -175,7 +167,7 @@ final class StudioServer: ObservableObject {
     /// warning rather than a blocked start — library, sync and printing work.
     static func findFFmpeg() -> String? {
         if let bundled = Bundle.main.resourceURL?
-            .appendingPathComponent("ffmpeg/ffmpeg").path,
+            .appendingPathComponent("bin/ffmpeg").path,
            FileManager.default.isExecutableFile(atPath: bundled) {
             return bundled
         }
@@ -189,6 +181,8 @@ final class StudioServer: ObservableObject {
     /// Must run on quit: an orphaned server would keep the port and the device
     /// websocket open.
     func stop() {
+        waiting?.cancel()
+        waiting = nil
         process?.terminate()
         process = nil
         state = .starting

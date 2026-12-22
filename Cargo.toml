@@ -1,0 +1,49 @@
+[workspace]
+members = ["dev"]
+
+[package]
+name = "funkuino"
+# The one version: the wheel (maturin) and the macOS app (mac/Makefile) read it.
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Manage an ESPuino kids' audio player: library mirroring, printable RFID cards, and a local web dashboard"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/sadilek/Funkuino"
+default-run = "funkuino"
+# What a source package holds. Named one by one, and from the root ("/"): a
+# publish cannot be taken back, and an open pattern once swept in the private
+# files checked out next to these.
+include = ["/src", "/web", "/tests", "/CLAUDE.md", "/README.md", "/LICENSE", "/pyproject.toml"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive", "string"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "signal"] }
+tokio-tungstenite = "0.28"
+unicode-normalization = "0.1"
+ureq = { version = "3", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+funkuino-dev = { path = "dev" }
+tempfile = "3"
+
+# Image work (covers, sheets) is unusable unoptimised.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = true

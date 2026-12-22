@@ -30,208 +30,181 @@ commit instead of stacking "fix the fix" commits on top.
 
 ## Layout
 
+One Rust program, `funkuino <command>`, with the web page built in. (It was
+Python until 0.5.0; the files it reads and writes are the same.)
+
 ```
 Funkuino/
-  bin/funkuino          # command dispatcher: `funkuino <command>` -> scripts/<command>.py
-  sync                  # wrapper: rsync-style mirror to the device
-  download              # wrapper: fetch audio into files/ (yt-dlp)
-  prepare               # wrapper: merge a folder of tracks into one audiobook
-  covers                # wrapper: extract title images into card-covers/
-  cards                 # wrapper: lay out card-covers/ into printable PDFs
-  studio                # wrapper: Funkuino Studio web app (dashboard + agent)
-  dev/shot.py           # headless screenshots of Studio (checkout-only, not shipped)
-  dev/fake_espuino.py   # a simulated ESPuino on localhost (checkout-only)
-  pyproject.toml        # the wheel: pipx-installable (see Python package)
-  hatch_build.py        # build hook: dependencies come from requirements.txt
-  scripts/
-    cli.py              # the command dispatcher (bin/funkuino and the console script)
-    espuino.py          # HTTP API client + device quirks (the knowledge lives here)
-    sync_state.py       # per-device upload manifest
-    rfid_cards.py       # RFID card table shared by all devices + reconcile logic
-    sync.py             # the rsync-style mirror CLI
-    download.py         # yt-dlp download in the ESPuino naming conventions
-    prepare.py          # concat + spoken intro (Hörspiel merge)
-    covers.py           # extract embedded covers -> card-covers/
-    cards.py            # select due covers, hand them to a print backend, mark them
-    card_backends/      # print media: pdf.py (A4 sheets), kartenschmiede.py (card service)
-    print_state.py      # manifest of already-printed covers
-    studio.py           # Studio: aiohttp server, WS hub, sync/cards jobs
-    studio_state.py     # Studio: library scan -> per-card pipeline status
-    studio_agent.py     # Studio: Claude Agent SDK session manager
-    studio_web/         # Studio: vanilla-JS frontend (index.html, app.js, style.css)
+  Cargo.toml            # the crate; owns the version of everything we ship
+  src/
+    cli.rs              # command dispatcher; extensions
+    paths.rs            # code/data/config folders, config.json, credentials.env
+    state_file.rs       # durable JSON manifests (fsync, .bak, .corrupt-…)
+    run_lock.rs         # one sync per box, one print run at a time, across processes
+    files.rs            # naming conventions, walking, NFC, remote paths
+    device.rs           # HTTP API client + device quirks (the knowledge lives here)
+    sync.rs             # `sync`: the rsync-style mirror
+    sync_state.rs       # per-device upload manifest
+    rfid_cards.rs       # RFID card table shared by all devices + reconcile logic
+    ytdlp.rs            # runs yt-dlp
+    ffmpeg.rs           # runs ffmpeg; the up-front check and install hint
+    download.rs         # `download`: yt-dlp in the ESPuino naming conventions
+    prepare.rs          # `prepare`: concat + spoken intro (Hörspiel merge)
+    covers.rs           # `covers`: extract embedded covers -> card-covers/
+    cards.rs            # `cards`: select due covers, hand them to a backend, mark them
+    render.rs           # crop covers, lay out sheets, write the PDF
+    backends/           # print media: pdf, kartenschmiede, plugin (external programs)
+    print_state.rs      # manifest of already-printed covers
+    library.rs          # library scan -> per-card pipeline status
+    studio/             # `studio`: api (routes), page (what the browser loads),
+                        #   hub (events), devices (box connections), jobs, settings, media
+    agent/              # the embedded agent: claude (CLI protocol), session, policy
+                        #   (permissions, prompts), shell (reads command lines)
+  web/                  # Studio's vanilla-JS frontend (index.html, app.js, style.css)
+  tests/                # integration tests against simulated boxes and a fake claude
+  dev/                  # crate `funkuino-dev`, never shipped: simulated ESPuino,
+                        #   demo library, headless screenshots, app icon
+  bin/funkuino          # checkout only: build if needed, then run
+  sync download …       # checkout only: one-line wrappers, `./sync` == `funkuino sync`
+  mac/                  # Funkuino.app (see macOS app)
+  pyproject.toml        # the wheel around the binary (see The wheel)
   extensions/           # git-ignored; commands not shipped with the app (see below)
   files/                # local media library (git-ignored) -> mirrored to device
   card-covers/          # git-ignored; full-res title images for printing cards
   print-sheets/         # git-ignored; generated printable PDFs
-  requirements.txt      # requests, websocket-client, yt-dlp, Pillow, aiohttp, claude-agent-sdk
-  .venv/                # git-ignored; created from requirements.txt
   status/               # git-ignored; sync-<mac>.json, print-history.json, rfid-cards.json, README.txt
 ```
 
-External tools: **ffmpeg** (audio conversion/merge) and macOS **`say`** (spoken
-intros) must be on PATH; `id3v2` is not required. (The packaged app brings its
-own ffmpeg — see *macOS app*.) Python deps (incl. **Pillow**
-for the card sheets) come from `requirements.txt` in the venv.
+External tools: **yt-dlp** (downloads), **ffmpeg** (conversion, merge) and macOS
+**`say`** (spoken intros). They stay separate programs. yt-dlp in particular must
+be updatable without a new Funkuino, because sites change. The packaged app
+brings its own yt-dlp and ffmpeg; a pipx install brings yt-dlp. `ytdlp.rs` looks
+next to our own binary first, then on PATH, and always passes `--ignore-config`:
+a user's own output template would break the naming.
 
-**ffmpeg is checked up front, never discovered by a crash.** It is the one
-dependency we cannot supply outside the macOS bundle, and *everything* audio
-shells out to it. `espuino.require_ffmpeg(purpose)` exits with an install
-command at the top of `prepare`/`download`/`covers` main() — before a long
-download, not after; `ffmpeg_hint()` reads /etc/os-release so the Linux hint
-names the right package manager. `ffmpeg_status()` additionally probes for
-**libmp3lame** (a build without it passes "is it installed" and then fails every
-conversion) and feeds Studio's `/api/state` → `tools.ffmpeg` → a persistent
-banner, plus a stderr warning at server start. `say` is treated differently on
-purpose: missing it only drops the spoken intro, so the merge continues.
+**ffmpeg is checked up front, never discovered by a crash.** Everything audio
+needs it. `ffmpeg::require(purpose)` fails with an install command at the start
+of `prepare`/`download`/`covers`: before a long download, not after.
+`install_hint()` reads /etc/os-release so the Linux hint names the right package
+manager. `ffmpeg::status()` additionally looks for **libmp3lame** (a build
+without it counts as installed and then fails every conversion) and feeds
+Studio's `/api/state` → `tools.ffmpeg` → a persistent banner. `say` is treated
+differently on purpose: missing it only drops the spoken intro.
 
-### Commands: one dispatcher, two spellings
+### Commands: one dispatcher
 
-`funkuino <command> [args…]` is the single entry point; a command is simply
-`scripts/<command>.py`, or `<data folder>/extensions/<command>.py` for anything
-not shipped with the app (see *Extensions*). Plus one special command,
-`funkuino python`, which is this installation's interpreter with the modules
-importable. The `./sync`, `./download`, … wrappers in the root are one-liners
-onto it and stay the convenient form **for humans**.
+`funkuino <command> [args…]` is the single entry point: the commands in
+`cli.rs`, then whatever `<data folder>/extensions/` adds (see *Extensions*). In
+a checkout `bin/funkuino` builds the release binary if anything changed and runs
+it; the `./sync`, `./download`, … wrappers are one-liners onto it for humans.
 
-The dispatcher itself is `scripts/cli.py`. `bin/funkuino` only picks the
-interpreter (bundle `runtime/` or `.venv/`) and calls into it; the installed
-console script *is* `funkuino.cli:main`. Two copies of the command routing, one
-in bash and one in Python, would drift apart. Commands run in-process via
-`runpy`, so Ctrl+C lands on the command (sync's manifest handling depends on
-that) instead of on a wrapper. Two things the bash version got for free and the
-Python one has to do by hand: printing the message of a string-valued
-`SystemExit` (`require_ffmpeg`, argparse) rather than swallowing it, and exiting
-quietly on `BrokenPipeError` (`funkuino … | head`).
+**The Studio agent must use the `funkuino <command>` form** (its sessions get the
+binary's folder on `PATH`). The reason is the permission layer: the allow and ask
+rules in `agent/policy.rs` are *text* patterns matched against the Bash command
+line, and the `./` form only matches while the agent's cwd is the checkout. A
+path handed over in an environment variable would be worse still:
+`$FUNKUINO_HOME/sync`, `"${FUNKUINO_HOME}/sync"` and the expanded absolute path
+are three different strings, so an ask rule would be one spelling away from
+silently not firing. Both spellings are listed in the ask rules, and
+`shell::head()` keeps the *subcommand* for the dispatcher (`funkuino sync`), so
+an "always allow" on a harmless subcommand cannot generalise to `funkuino sync`.
 
-**The Studio agent must use the `funkuino <command>` form** (its sessions get
-`bin/` on `PATH`). The reason is the permission layer: `ALLOWED_TOOLS` and
-`ASK_RULES` are *text* patterns matched against the Bash command line, and the
-`./` form only matches while the agent's cwd is the checkout — which stops being
-true as soon as code and data live apart. A path handed over in an environment
-variable would be worse still: `$FUNKUINO_HOME/sync`, `"${FUNKUINO_HOME}/sync"`
-and the expanded absolute path are three different strings, so an ask rule would
-be one spelling away from silently not firing. Both spellings are therefore
-listed in `ASK_RULES`, and `_bash_head()` keeps the *subcommand* for the
-dispatcher (`funkuino sync`), so an "always allow" on a harmless subcommand
-cannot generalise to `funkuino sync`.
+Print with the `out!`/`err!` macros, not `println!`, which panics when the reader
+goes away (`funkuino … | head`).
 
-### Code root vs. data root
+### Code, data and config folders
 
-`espuino.REPO_ROOT` is where the **code** lives (wrappers, scripts, Studio web
-assets) — read-only in a packaged app, so nothing may be written below it.
-`espuino.BUNDLED_LAYOUT` says whether that root is one of *ours* (a checkout or
-the bundle, both of which have `bin/funkuino` next to `scripts/`) or
-site-packages from a pip install; it decides the data-root default and how our
-own code spells a `funkuino <command>` invocation
-(`dispatcher_argv()` / `dispatcher_bin_dir()`).
-`espuino.DATA_ROOT` is where the **user's stuff** lives and is what everything
+All in `paths.rs`. The program is self-contained: the web page and this file are
+compiled in. Only a binary running from a checkout (`paths::checkout()`) reads
+`web/` from disk, so a frontend edit needs a reload and no build.
+
+`paths::data_root()` is where the **user's stuff** lives and is what everything
 else derives from: `files/`, `card-covers/`, `print-sheets/`, `status/`,
 `extensions/`, `CLAUDE.local.md`, and the agent session's cwd. **Nothing in it
 is hidden**: someone copying a library by hand takes the folders they can see,
 and a lost `status/` means re-uploading everything and reprinting every card
-(it says so in its own README.txt). Its two manifests stay separate files —
-the sync manifest is rewritten twice per uploaded file, and that write must not
-be able to take the print history with it.
+(it says so in its own README.txt). Its manifests stay separate files: the sync
+manifest is rewritten twice per uploaded file, and that write must not be able
+to take the print history with it.
 
-**Durability** (`espuino.write_text_atomically` / `keep_backup` /
-`read_json_state`): temp file + rename is only half of it — the rename can
-reach disk before the data, and a power cut then leaves an *empty* file where
-the manifest was. So the temp file is fsynced before the rename and the
-directory after it (not on Windows, which cannot open a directory; NTFS
-journals the rename). Each run keeps one previous-good `.bak`, and a file that
-does not parse is moved aside as `.corrupt-<ts>` rather than silently ignored:
-the old code started fresh and overwrote the evidence on the next save, so a
-corrupted manifest was indistinguishable from a new installation while quietly
-re-uploading the whole library. Callers report the outcome (`load_status`,
-`espuino.state_warning`). SQLite was considered and rejected: it drops `-wal` /
-`-shm` siblings next to the file (the very thing a hand-copied library loses),
-makes the state unreadable to the user, and would still need the pending-marker
-semantics modelled by hand.
+It resolves as **`FUNKUINO_DATA_DIR` > `data_dir` in `config.json` > the checkout
+> `~/Funkuino`**. `config.json` is in `FUNKUINO_CONFIG_DIR` or the platform's
+config folder: `~/Library/Application Support/Funkuino`, `%APPDATA%\Funkuino`,
+else `$XDG_CONFIG_HOME/funkuino`. Both are also options, given before the
+command: `funkuino --config-dir DIR --data-dir DIR <command>`. `--config-dir` is
+how the app's first-run flow is tested without disturbing the real installation.
+The config file is how the packaged app tells the command line which folder it
+was pointed at, so both operate on one library.
 
-**Every text file is read and written with `encoding="utf-8"`** — never a bare
-`read_text()` / `write_text()` / `open()`, which use the locale's charset.
-Only on macOS and UTF-8 Linux is that the same thing; under Windows (cp1252) or
-a Latin-1 locale it was not: the ffmpeg concat list (ffmpeg expects UTF-8)
-either failed to encode an en dash or named files ffmpeg could not find, and a
-`data_dir` with an umlaut in `config.json` (written as UTF-8 by the app's
-JSONEncoder) resolved to a non-existent folder, so Studio showed an empty
-library. `LC_ALL=de_DE.ISO8859-1` on a Mac reproduces such a system.
+**Credentials do not live in the library**: `credentials.env` (`SDK_TOKEN=…`)
+sits next to `config.json`, because a media library gets copied, shared and
+backed up. `.env` in the data folder or the checkout is still read, for older
+setups; that is decided per key, so a cleared secret stays as `KEY=` lest the old
+file show through. The agent's transient progress files live there too, and
+`locks/` (`run_lock.rs`): not in the library, which may be on a network drive.
 
-The **credentials do not live in the library**: `credentials.env` (`SDK_TOKEN=…`)
-sits next to `config.json` in the config directory, because a media library gets
-copied, shared and backed up and a token should not ride along. `.env` in the
-data folder or the checkout is still read if present, for older setups.
-Transient per-session progress files live there too, not in the user's music
-folder. It resolves as **`FUNKUINO_DATA_DIR` > app config file
-(`config.json`, `{"data_dir": …}`, in `FUNKUINO_CONFIG_DIR` or the platform's
-config directory) > the checkout**. `_default_config_dir()` picks that per
-platform — `~/Library/Application Support/Funkuino`, `%APPDATA%\Funkuino`,
-else `$XDG_CONFIG_HOME/funkuino` — and asks `sys.platform`, never `os.uname()`,
-which does not exist on Windows and would fail at *import* time.
-
-Both roots are also dispatcher options — `funkuino --config-dir DIR --data-dir
-DIR <command>` — which are applied to the environment before espuino.py is
-imported, since it resolves them at *import* time (a flag parsed inside a script
-would be too late). `--config-dir` is how the app's first-run flow is tested
-repeatedly without disturbing the real installation. Default = the checkout, so
-a plain `git clone` behaves exactly as before; the config file is how a packaged
-app tells the CLI which folder it was pointed at, so both operate on one library
-instead of diverging. **A pip install has no checkout to default to** — its
-REPO_ROOT is site-packages, which is no place for a media library — so it falls
-back to `~/Funkuino` (`_default_data_dir()`), visible in the home directory for
-the same reason nothing inside the data folder is hidden. Use
-`espuino.data_or_repo(name)` for the per-installation side files — they belong
-to the data folder but may still sit in the checkout (the private overlay
-symlinks them there).
-
-Consequence for the agent: with a separate data folder its cwd holds no
-CLAUDE.md, so `_system_append()` appends the code root's CLAUDE.md explicitly
-(`setting_sources=["project"]` still picks up a data-folder CLAUDE.md on top).
-Where that file *is* differs per installation, hence `espuino.knowledge_file()`:
-above the code in a checkout and in the bundle, inside the package in a wheel
-(there is no "above" in site-packages), which is why pyproject force-includes
-it.
+**Durability** (`state_file.rs`): temp file + rename is only half of it. The
+rename can reach disk before the data, and a power cut then leaves an *empty*
+manifest. So the temp file is fsynced before the rename and the directory after
+it. Each run keeps one previous-good `.bak`, and a file that does not parse is
+kept as `.corrupt-<ts>` rather than ignored: starting fresh would overwrite the
+evidence, and a corrupted manifest would look like a new installation while
+quietly re-uploading the whole library. Callers report the outcome
+(`LoadStatus::warning`). **Reading never changes the disk**; the save that
+replaces a damaged file puts it aside. Studio reads the manifests for display
+long before a run does, and when reading moved the file away, that first look
+used up both backup and warning. SQLite was considered and rejected: it drops
+`-wal`/`-shm` siblings next to the file (the very thing a hand-copied library
+loses), makes the state unreadable to the user, and would still need the
+pending-marker semantics modelled by hand.
 
 ### Extensions
 
-Commands that are not shipped with the app — private tooling, machine-local
-helpers — live in `<data folder>/extensions/`:
+Commands that are not shipped live in `<data folder>/extensions/`:
 
 ```
 extensions/topic.py                  # the command: `funkuino topic …`
 extensions/topic.permissions.json    # {"allow": [...], "ask": [...]} for the agent
 ```
 
-The script is run with `scripts/` on `PYTHONPATH`, so it imports `espuino`,
-`download`, … like a shipped one (it is usually a symlink into another checkout,
-and Python would otherwise resolve the sibling imports next to the *target*).
-`studio_agent._extension_rules()` merges every `*.permissions.json` into
-`ALLOWED_TOOLS`/`ASK_RULES`, so an extension carries its own gating instead of
-this repo needing to know about it; an extension that declares nothing falls
-through to the auto-mode classifier, which is the safe default. A broken
-manifest is skipped, never fatal.
+Any executable will do; a `.py` file is run with the system's `python3`. It gets
+`FUNKUINO_DATA_DIR` and `FUNKUINO_CONFIG_DIR` in its environment and `funkuino`
+on its `PATH`, and does its work by calling `funkuino …`. There are no modules
+to import (before the Rust version there were: `import espuino`, `download`, …).
+`funkuino download --audiobook` takes several URLs and merges them in the given
+order, which is what a script that picks tracks by itself needs.
 
-Why not `scripts/`: that is the code root, read-only in a packaged app. The
-private overlay's `install` therefore links into `extensions/` and cleans up its
-older `scripts/topic.py` / `.agent-allow.json` links (which still work in a
-checkout — `.agent-allow.json` is still read — but have no place in an app).
+`policy::rules()` merges every `*.permissions.json` into the allow and ask rules,
+so an extension carries its own gating. One that declares nothing falls through
+to the auto-mode classifier, which is the safe default. A broken file is skipped,
+never fatal. `.agent-allow.json` in the data folder or checkout is read too.
 
-Print media follow the same idea: `<data folder>/extensions/card_backends/<name>.py`
-adds a `cards --backend <name>` (see *Print backends*). A shipped backend of the
-same name wins, and a plugin is loaded by file path, so it cannot shadow a
-shipped module.
+A program in `extensions/card_backends/` adds a print medium (see *Print
+backends*).
 
 ## Quickstart
 
 ```bash
-# one-time setup (development; an end user on Linux installs the wheel with pipx)
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-
+# needs Rust (https://rustup.rs), ffmpeg and yt-dlp; the first run builds
 ./sync                 # upload new/changed files from files/ to the device
 ./sync --dry-run       # show what would change, touch nothing
 ./sync --delete        # also remove device files not present locally
 ./sync --host <ip>     # target a specific device
 ```
+
+Checks before handing over a change:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test             # needs no box, network or ffmpeg; about 10 s
+node --check web/app.js
+```
+
+`tests/common/mod.rs` sets up a throwaway installation with simulated boxes
+(`funkuino_dev::fake`), and `tests/agent.rs` a stand-in for the Claude CLI. To try
+things by hand: `cargo run -p funkuino-dev -- fake-espuino --port 8181 --name Anna`
+is a box on localhost, `… seed <folder>` a demo library.
 
 Config precedence: CLI flags > `ESPUINO_*` env vars > saved settings >
 defaults. Relevant vars: `ESPUINO_HOST`, `ESPUINO_LOCAL_DIR`,
@@ -239,20 +212,26 @@ defaults. Relevant vars: `ESPUINO_HOST`, `ESPUINO_LOCAL_DIR`,
 if the web UI is password protected). The saved settings are `host`,
 `remote_root` and `http_user` in `config.json` and `ESPUINO_HTTP_PASSWORD` in
 `credentials.env` — what Studio's settings dialog writes, read by
-`espuino.Config.from_env`, so every command talks to the device set up there. `FUNKUINO_DATA_DIR` moves the whole data folder (see *Code root vs.
-data root*): `FUNKUINO_DATA_DIR=/Volumes/Media/Funkuino ./cards --dry-run`.
+`device::Config::load`, so every command talks to the device set up there.
+`FUNKUINO_DATA_DIR` moves the whole data folder:
+`FUNKUINO_DATA_DIR=/Volumes/Media/Funkuino ./cards --dry-run`.
 
 ## How the mirror works (and why)
 
 One-way mirror `files/ -> device`, rsync-style:
 
-1. **Existence** comes from a fast recursive HTTP directory listing.
+1. **Existence** comes from a fast recursive HTTP directory listing. A file the
+   manifest calls synced but the box no longer has (new or formatted SD card) is
+   uploaded again. Names are compared as FAT does (`sync::fat_name`: no case, no
+   trailing dots or spaces), or such files would be sent at every sync.
 2. **Change detection** comes from a local per-device manifest
    (`status/sync-<mac>.json`) recording the size+mtime of each file we last
    uploaded — the device offers no cheap way to read a remote file's size.
 3. New and changed files are uploaded (strictly one at a time). `--delete`
    removes device files/dirs absent locally (with a guard: it refuses if the
    local side is empty; `/backup.txt` is never deleted).
+4. One run per box at a time, whoever starts it (`sync::claim_box`): terminal,
+   Studio and the agent would otherwise share the SD card and the manifest.
 
 **Crash / Ctrl+C safety (important).** A file is only ever trusted as synced
 after its upload *confirmably* completed:
@@ -268,8 +247,8 @@ after its upload *confirmably* completed:
   not a truncated leftover, so we re-upload it. Pass `--adopt-existing` only for
   the deliberate one-time seeding of a device already known to hold good files.
 * **Studio asks instead of guessing** (a box whose SD card was filled at a
-  computer). `mirror()` counts the device files the manifest has no entry for
-  (`Stats.adoptable`); with `offer_adopt` a real run returns right after the
+  computer). `sync::mirror()` counts the device files the manifest has no entry for
+  (`Stats::adoptable`); with `offer_adopt` a real run returns right after the
   listing, before the first upload, with `adopt_offered` set, and Studio's Sync
   tab shows "N von M Dateien liegen dort bereits …" with *Übernehmen und
   synchronisieren* (`POST /api/sync {"adopt": true}` = `--adopt-existing`),
@@ -278,9 +257,12 @@ after its upload *confirmably* completed:
   only for an empty manifest: a unit uploaded from the Bibliothek first would
   otherwise have made the question never come. It does **not** ask when the
   manifest was recovered from its `.bak` or lost
-  (`SyncState.knows_own_uploads`): only a cleanly loaded manifest guarantees
+  (`SyncState::knows_own_uploads`): only a cleanly loaded manifest guarantees
   that a file it lacks is not one of our own interrupted uploads, since those
-  always leave a pending marker. The CLI's dry run points at
+  always leave a pending marker. That doubt is kept in the manifest
+  (`uncertain`) until a sync has run to the end. The answer carries which box and
+  base folder the question was about (`offer`), since another tab may have
+  switched boxes meanwhile. The CLI's dry run points at
   `--adopt-existing` in the same situation.
 
 **Large files.** The device writes to SD slower than the network delivers, so a
@@ -309,7 +291,7 @@ auto-detects the kind; override any name part with flags.
 | Hörspiel | playlist + `--audiobook` | `<Series>/<NNN> - <Title>.mp3` — all parts merged into ONE file with a spoken "<Series>. <Title>." intro (Folge index always 3 digits) |
 
 Names come from source metadata. For an **album** the flat playlist is useless
-(no artist; it titles itself `Album - <name>`), so `do_album` probes the first
+(no artist; it titles itself `Album - <name>`), so `download` probes the first
 track's tags for the real `artist`/`album` and strips any `Album -/EP -/Single -`
 prefix — a plain `./download <album-url>` now yields a sane `<Artist> - <Album>/`
 without a first failed attempt. Still pass `--artist`/`--album` when you want a
@@ -327,13 +309,13 @@ what classifying and naming needs: playlist title and count, every entry with
 its duration, the first track's tags (artist, album, release year, channel),
 and the names a plain song/album download would pick. The intake agent starts
 with it instead of hand-rolled `yt-dlp -J` pipelines (which took it three
-rounds). Probing sets `ignore_no_formats_error`, so Premium-only tracks still
+rounds). Probing passes `--ignore-no-formats-error`, so Premium-only tracks still
 yield their tags without cookies. Every download reports its card cover:
 `cover -> <path>`, or a `WARNING` with the reason (no thumbnail, or ffmpeg
 could not convert it) — a silent miss used to send the agent digging through
 the code.
 
-**Matching the existing library.** `download.py` compares nothing: it creates
+**Matching the existing library.** `download` compares nothing: it creates
 the folder exactly as the series/artist name is passed, so `--series "Bibi &
 Tina"` next to an existing `files/Bibi und Tina/` yields a second folder (and a
 second group in Studio). So before every download, look in `files/` for what the
@@ -351,7 +333,7 @@ new title belongs to and take over its spelling verbatim:
   spelling looks wrong itself. Never rename existing folders on your own: that
   re-uploads them and orphans their RFID card assignments.
 - **A `_` in a folder name is a character file names cannot hold.**
-  `download._safe()` turns `/\:*?"<>|` into `_`, so the series *Die drei ???
+  `download` turns `/\:*?"<>|` into `_`, so the series *Die drei ???
   Kids* lives in `files/Die drei ___ Kids/`. Always pass the real spelling
   (`--series "Die drei ??? Kids"`): the folder comes out the same, and the
   name also goes into the artist/album tags, which keep the `???`. Never
@@ -365,15 +347,20 @@ the folder or read the code to check where a download lands.
 
 **Parallel downloads** (several Studio sessions at once) do not touch each
 other's files. A song and a Hörspiel download into a work dir of their own,
-`<target folder>/.__dl_<key>_<pid>__/` (in `espuino.IGNORE_PATTERNS`, so sync
+`<target folder>/.__dl_<key>_<pid>__/` (`files::is_ignored`, so sync
 and Studio skip it), and only the finished MP3 is moved into place; a work dir
 whose process is gone is removed by the next run. Neither overwrites: a
 Hörspiel stops before downloading when its Folge number is taken
 (`NNN - *.mp3` exists, whatever the title) or another run is downloading the
 same number right now, a song when `Lieder/<Artist> - <Title>.mp3` exists —
 each with an `ERROR:` naming the file. The number then is the user's call.
+`prepare` refuses likewise when its output exists. Finished files are put in place
+with `files::move_new`, which cannot replace one that appeared in between.
 Albums still download straight into their folder; two runs of the *same*
 album would collide, different albums do not.
+
+**A Hörspiel from several links**: `--audiobook` takes any number of URLs
+(videos or playlists) and merges all their tracks in the given order.
 
 ```bash
 ./download "<song-url>"
@@ -396,20 +383,22 @@ separate part-tracks. What we actually want (decided with the user):
   it plays as one playlist and the ESPuino's prev/next buttons step between the
   stories. So `files/Kleiner Dodo/Folge 1/01 Der seltsame Kasten.mp3`, ….
 - **One cover for the whole folder** at `card-covers/<Series>/<Folge N>.jpg`
-  (mirrors the folder = one card), *not* one per story. `do_album` already saves
-  a single folder cover — just move it to the mirrored path.
+  (mirrors the folder = one card), *not* one per story. The album download already
+  saves a single folder cover — just move it to the mirrored path.
 - **No spoken intro, no embedded cover** (device has no display; stories are
   self-contained), and **drop any marketing parenthetical** from names, e.g.
   `(Das Original-Hörspiel zur TV-Serie)`.
 
-There is no `./download` flag for this shape yet — download as an album, then run
-the per-story regroup+merge (ad-hoc script; folder → `<Series>/<Folge N>/`).
+There is no `./download` flag for this shape yet: download as an album, then
+regroup and merge per story with shell and ffmpeg (write the concat list with
+absolute paths, one `file '<path>'` per line, a `'` in a path as `'\''`), into
+`<Series>/<Folge N>/`.
 
 `./prepare <folder>` runs the Hörspiel merge standalone on any folder of tracks:
 render a spoken intro with macOS `say` (system default voice — do **not** pass a
 named voice, they sound bad), and concat everything with `ffmpeg -c copy` (no
 re-encode; the intro is rendered to the tracks' exact sample-rate/channels so
-streams join cleanly). `spoken_title()` turns separators into sentence breaks so
+streams join cleanly). `prepare::spoken_title()` turns separators into sentence breaks so
 `say` pauses (`"A - B"` → `"A. B."`).
 
 **Cover art.** The device has **no display**, and a large cover at the very start
@@ -424,8 +413,8 @@ never reach the device.
 One card == one RFID tag == one title image, so the granularity follows what a
 card plays: a Hörspiel is one merged file → one cover; a **song** is one file →
 one cover; an **album** is the whole *folder* played as one playlist → a **single**
-cover at `card-covers/<Artist> - <Album>.jpg` (download's `do_album` saves just
-one, not one-per-track). Note `./covers`, which walks `files/` per-mp3, would
+cover at `card-covers/<Artist> - <Album>.jpg` (`download` saves just one, not
+one-per-track). Note `./covers`, which walks `files/` per-mp3, would
 re-create per-track covers for an album — so re-extract albums with care.
 
 ## Printing RFID cards
@@ -440,11 +429,11 @@ cut it into square cards.
   **tick marks** in the page margins mark every cut line (top/bottom and
   left/right) so a ruler can be laid edge-to-edge for one straight cut per line.
 - Source covers are typically 16:9 video thumbnails: a square title image (with
-  the episode title baked in) centred between solid colour bars. `cards.py`
-  **trims the uniform bars and centre-crops to a square** (`prepare_card` →
-  `_trim_uniform_border` + `_centre_square`), reproducing the manual crop. The
+  the episode title baked in) centred between solid colour bars. `render.rs`
+  **trims the uniform bars and centre-crops to a square** (`square_card`),
+  reproducing the manual crop. The
   title text is inside the square, so it survives; the bars are only left/right.
-- **Manifest (`status/print-history.json`, `print_state.py`).** Printing is
+- **Manifest (`status/print-history.json`, `print_state.rs`).** Printing is
   device-independent (a card maps to a *file*), so there is a single manifest
   next to the sync ones — not one per device like sync. It records size+mtime per printed
   cover. This is what makes **`./cards` with no arguments print only what's new**:
@@ -464,31 +453,32 @@ cut it into square cards.
 
 **Interactive picking lives in Studio.** Hand-picking covers onto a sheet (with
 thumbnails, newest first, printed ones greyed/badged, backlog shortcut, undo
-with hover-spotlight) is the **Kartendruck** tab of `./studio`. It reuses
-`render_pages`/`save_pdf`/`PrintState` from cards.py verbatim, so its sheets are
-identical to `./cards`' and revert with the same `./cards --undo`. (A separate
-`./cards-ui` wrapper existed before Studio integrated it and was removed.)
+with hover-spotlight) is the **Kartendruck** tab of `./studio`. It goes through
+the same backends and `cards::record_run`, so its sheets are identical to
+`./cards`' and revert with the same `./cards --undo`.
 
 **Full pages only.** You can only laminate whole A4 sheets, so a run whose last
 page is partial (e.g. 10/12 cards) prints a `NOTE:` saying how many more covers
 would fill it. The intended fix: **`./cards --undo`** drops that run (its covers
 count as new again *and* its auto-generated sheet in `print-sheets/` is deleted —
-a custom `--out` file is left in place), then download a couple more Hörspiele
+a file named with `--out` is left in place, wherever it is), then download a couple more Hörspiele
 and re-run `./cards` for a full sheet. Undo is stackable (repeat to step further
 back); the manifest records each run's covers with their prior state so a run is
 reverted exactly, and `--reset` prunes that history too.
 
 Other flags: `--cols N`, `--card-cm F`, `--no-marks` (no cut ticks), `--no-trim`
-(skip bar trimming), `--out FILE`. Uses **Pillow**; pages render at 300 DPI.
-`--open` (default) hands the result over (`card_backends.reveal`: `open` on
-macOS, `os.startfile` on Windows, `xdg-open` for a file elsewhere).
+(skip bar trimming), `--out FILE`. Pages render at 300 DPI. `--open` (default)
+hands the result over (`backends::reveal`: `open` on macOS, the file's program on
+Windows, `xdg-open` elsewhere).
 
 ### Print backends (`--backend`)
 
-`cards` owns *which* covers are due and the marking; the medium is a backend in
-`scripts/card_backends/` (contract in its `__init__.py`): `NAME`, `LABEL`,
-`PAGE`, `add_arguments`, `describe` (dry run), `emit` → `Artifact`, optionally
-`preflight` and `notice`. `cards.record_run()` is the **one** place a run is
+`cards` owns *which* covers are due and the marking; the medium is a
+`backends::Backend`: its id, label and flags, `describe` (dry run), `emit` →
+`Artifact`, optionally `preflight` and `notice`. A program in
+`<data folder>/extensions/card_backends/` is a medium too, spoken to in JSON
+(protocol in `backends/plugin.rs`); a shipped backend of the same name wins.
+`cards::record_run()` is the **one** place a run is
 written into `status/print-history.json`, for the CLI and Studio alike, so
 `--undo`/`--reset` mean the same for every medium. It marks only the covers the
 artifact lists as `placed` (all when None): a card the service refused stays
@@ -543,10 +533,9 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   the `ESPUINO_*` variables are **overrides for one run only**: they win over
   the saved value, and the dialog names the flag/variable and the value in
   force under the field, while the field itself edits the saved value.
-  Device settings and features apply live (`_apply_device_config` drops the
-  client, the cached `/info` and card assignments, rescans, and restarts the
-  device listener; refused with 409 while a sync runs); port and browser only
-  at the next start. `--host` is also exported as `ESPUINO_HOST`, so the
+  Device settings and features apply live (the box connections are rebuilt and
+  the library rescanned; refused with 409 while a sync runs); port and browser
+  only at the next start. `--host` is also exported as `ESPUINO_HOST`, so the
   agent's `funkuino sync` targets the same device. The macOS app passes
   `--port` and `--no-browser` (the dialog hides those two in the app) but no
   longer `--host`, which would pin the device for the whole run; its setup
@@ -555,13 +544,13 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   the Druck column are hidden, without the agent its tab and the Bibliothek's
   URL field (URL downloads run through the agent). Their `/api/cards/*` and
   `/api/agent/*` endpoints then answer 404, and `/api/state` reports both under
-  `features`. `h_index` marks the hidden elements in the served HTML, so they
-  do not flash up before the first state arrives.
+  `features`. `page::render_index` marks the hidden elements in the served HTML,
+  so they do not flash up before the first state arrives.
 - **A unit = one RFID card**, derived from the `files/` naming conventions
   (album folder, Hörspiel file, `Folge N` subfolder, Lieder track). A top-level
   folder containing a **`.album` marker file** counts as an album too (used for
   compilations like `Kinderweihnacht` that lack the `Artist - Album` name form);
-  the marker is in `espuino.IGNORE_PATTERNS`, so it never syncs to the device.
+  the marker is ignored (`files::is_ignored`), so it never syncs to the device.
   Pipeline status comes from the existing manifests only — sync from the newest
   `status/sync-*.json`, print from `status/print-history.json`, covers from
   `card-covers/` — Studio adds no state files of its own.
@@ -586,8 +575,8 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
 - **Several devices** (one box per child, one library): config.json holds
   `devices: [{id, name, host}]` plus `active_device`; without the list there
   is one device from the old `host` key, and a single unnamed device is
-  written back that way (`espuino.saved_devices` / `active_device`,
-  `studio._devices_config`). `host` is kept equal to the active device's
+  written back that way (`device::saved_devices` / `active_device`,
+  `settings::devices_config`). `host` is kept equal to the active device's
   address for anything that reads only it. Base folder and login are shared.
   The header chip becomes a switcher (popover menu) once there are two;
   switching (`POST /api/device/select`) re-points Bibliothek, Sync and the
@@ -598,9 +587,9 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   `player` events reach the page. The Sync column reads the active device's
   manifest by MAC, before the MAC is known by the address stored in it.
   `--host`/`ESPUINO_HOST` pin a single device for the run, as before. An
-  address may carry a port (`host:8080`, `espuino.split_host`), which is how
-  `dev/fake_espuino.py` runs several simulated boxes on one machine.
-- **Cards are shared** (`rfid_cards.py`, `status/rfid-cards.json`): Studio
+  address may carry a port (`host:8080`, `device::split_host`), which is how
+  several simulated boxes (`funkuino-dev fake-espuino`) run on one machine.
+- **Cards are shared** (`rfid_cards.rs`, `status/rfid-cards.json`): Studio
   assigns into one table and reconciles every device against it at each
   connect: entries stored library-relative (`path`), verbatim
   (`fileOrUrl`, e.g. web radio) or as `modId`. Per device MAC it remembers
@@ -633,8 +622,8 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   saved play position on the box (`AudioPlayer_NvsRfidWriteWrapper` is keyed
   by tag), so two children's copies of a Hörspiel do not share a position.
 - **Offline says why.** Listener and ping keep the last failure per box
-  (`DeviceConn.error`, from `failure_reason()`: the innermost OS error of the
-  requests/aiohttp chain, DNS and timeouts by name). It goes to `/api/state`
+  (`DeviceState::error`: the innermost OS error of the chain, DNS and timeouts
+  by name). It goes to `/api/state`
   (`device.error`, `devices[].error`), the chip and switcher tooltips, a
   "Grund" row in the Sync tab and the ping toast, and to stderr once per new
   reason plus a "wieder erreichbar" line. It used to be a bare "offline":
@@ -646,19 +635,24 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   `curl` and Python from a newer tab could. A box that is off answers
   `EHOSTDOWN` ("Host is down") instead. Fix: start Studio from a new
   window/tab, or check System Settings → Privacy & Security → Local Network.
-- **Download progress**: `download.py` writes a JSON status snapshot when
-  `FUNKUINO_PROGRESS_FILE` is set (strictly inert otherwise — see
-  `scripts/progress.py`); Studio sets it per agent session and streams the
+- **Download progress**: `download` writes a JSON status snapshot when
+  `FUNKUINO_PROGRESS_FILE` is set (`progress.rs`); Studio sets it per agent session and streams the
   polled snapshots to the intake strip as a real per-track progress bar.
-- **The agent is the Claude Agent SDK** (`claude-agent-sdk`), authenticated with
-  the subscription token in `credentials.env` (`SDK_TOKEN=…`, created with
-  `claude setup-token`, valid ~1 year — recreate it when sessions fail with auth
-  errors). Sessions run in this repo with this CLAUDE.md loaded
-  (`setting_sources=["project"]`); pasting a URL starts the guided intake flow
-  (classify → download → verify naming/covers → report, questions in German).
-- **Permissions** (deliberate design decision): `permission_mode="auto"` +
-  guardrails. Read-only tools, the harmless commands (`funkuino download` /
-  `prepare` / `covers`) and `.venv/bin/python` are allowlisted (deterministic,
+- **The agent is the user's own Claude Code CLI**, run as a child process and
+  spoken to in its stream-json protocol (`agent/claude.rs`), as the Agent SDKs do.
+  There is no SDK for Rust. It is authenticated with the subscription token in
+  `credentials.env` (`SDK_TOKEN=…`, created with `claude setup-token`, valid ~1
+  year — recreate it when sessions fail with auth errors). Sessions run in the
+  data folder. A CLAUDE.md there is picked up by the CLI
+  (`--setting-sources=project`); this one is compiled in and appended to the
+  system prompt, unless the data folder is the checkout and the CLI finds it by
+  itself. `CLAUDE.local.md` (data folder, else checkout) is appended too.
+  Pasting a URL starts the guided intake flow (classify → download → verify
+  naming/covers → report, questions in German).
+- **Permissions** (deliberate design decision): `--permission-mode=auto` +
+  guardrails (`agent/policy.rs`). Read-only tools, the harmless commands
+  (`funkuino download` / `prepare` / `covers`) and `yt-dlp`, `ffmpeg` and simple
+  file commands are allowlisted (deterministic,
   no classifier; a git-ignored `.agent-allow.json` may add machine-local
   patterns); an explicit **ask-list** (`funkuino sync`, `funkuino cards`,
   `sudo`, `git push` — via `--settings`
@@ -666,14 +660,14 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   evaluated *before* the mode; everything else is decided silently by the
   auto-mode classifier — it approves or **denies** (never asks; denials look
   like failed tool calls to the agent). `AskUserQuestion` is on the ask-list
-  because auto mode routes around `can_use_tool`, which the question cards
-  depend on. Any sync from the agent deliberately needs approval (it would
+  because auto mode otherwise skips the `can_use_tool` request, which the
+  question cards depend on. Any sync from the agent deliberately needs approval (it would
   bypass Studio's device lock — even a dry-run does the full recursive device
   listing) and is auto-denied while a Studio sync runs.
-- **`rm`/`rmdir` are gated by a PreToolUse hook** (`_gate_rm`), not an ask
+- **`rm`/`rmdir` are gated by a PreToolUse hook** (`policy::gate`), not an ask
   rule: `Bash(rm*)` raised a card for every `rm -f /tmp/cover.webp` the agent
   tacked onto a command, so the user approved without reading. The hook parses
-  the command line (`rm_outside_temp`) and answers `"ask"` only when a target
+  the command line (`shell::rm_outside_temp`) and answers `"ask"` only when a target
   may lie outside the temp folders (`/tmp`, `/var/tmp`, `$TMPDIR`; `cd /tmp &&`
   is followed). It **only escalates, never allows**: an allow would approve the
   rest of a compound command too; a temp-only rm falls through to the
@@ -683,18 +677,24 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   `"ask"` in auto mode reaches `can_use_tool` with the reason in
   `context.decision_reason`; a temp rm runs with no card. Careful when testing
   with a scratch library under `/tmp`: its files count as temp then.
-- The read-only tools in `allowed_tools` (`Read`, `Glob`, `Grep`, `TodoWrite`)
-  make the SDK print a `CanUseToolShadowedWarning` at every connect; that one
-  exact message is filtered out, since bypassing `can_use_tool` is the point.
-- **Load-bearing SDK detail** (do not "simplify" away): sessions use
-  `client.connect()` with no prompt plus one `client.query()` per turn. Passing
-  a finite async-generator prompt instead makes the SDK close the input stream
-  and `can_use_tool` silently never fires — questions/permissions would hang.
+- **The same hook asks for any sync** (`shell::may_sync`), because the allowed
+  `funkuino download` has a `--sync` option. "Immer erlauben" is not offered where
+  the first words do not say it all (`shell::lasting_head`): behind
+  `funkuino --data-dir …`, `FOO=1 …`, `sudo`, `sh -c`.
+- **Load-bearing protocol detail** (do not "simplify" away): the CLI's stdin
+  stays open for the whole session, with one user message per turn. Its
+  permission requests (`can_use_tool`) and hook calls are answered over that same
+  stdin. If it closes, they silently never come, and questions and permissions
+  hang.
+- **The protocol is not a public contract.** A new CLI version may change it.
+  `tests/agent.rs` plays our side against a stand-in, so it cannot notice; when
+  sessions fail after a CLI update, compare with what the current Python Agent
+  SDK sends.
 - **Sessions survive a restart.** Each is an append-only log,
   `<config dir>/agent-sessions/<id>.jsonl`: the replay events plus `{"meta"}`
   records (last wins) holding the Claude Code session id. On start they load
-  dormant — no CLI process until the next message, which connects with
-  `resume=` so the agent remembers the conversation (if the CLI has since
+  dormant — no CLI process until the next message, which starts it with
+  `--resume` so the agent remembers the conversation (if the CLI has since
   deleted its transcript, the session starts fresh with a notice). Cards left
   open get a `resolved` event marking them expired, and a session that was
   mid-turn becomes `interrupted`; nothing resumes on its own. Only sessions of
@@ -703,31 +703,37 @@ works*), **Kartendruck** (the full card picker, integrated; sheets are
   trash icon (on hover, not offered while a session runs) deletes the log
   without asking. The global ws `seq` starts at the clock in ms, so it keeps
   rising across restarts and the restored seqs never collide with new ones.
-- **Stopping is immediate, tabs or not.** aiohttp waits for running handlers
-  before it exits (60 s by default), and an open tab's `/ws` handler only
-  returns when its socket closes — so a SIGTERM with a tab open used to take
-  ~45 s. `on_shutdown` closes every hub socket (1001 Going Away; the tab
-  reconnects with backoff to the next start) and `shutdown_timeout` is 3 s:
-  jobs run as tasks, not inside requests, so nothing needs the long grace.
-- **Frontend updates reach the page.** `h_index` stamps `style.css`/`app.js`
-  with `?v=<mtime>` and every page/asset goes out with `Cache-Control:
+- **Stopping is immediate, tabs or not.** A server waits for its open
+  connections before it exits, and a tab's `/ws` only ends when its socket
+  closes. So the hub closes every socket first (1001 Going Away; the tab
+  reconnects with backoff to the next start), and whatever is left gets 3 s
+  (`STOP_GRACE`). Jobs run as tasks, not inside requests, so nothing needs longer.
+- **Frontend updates reach the page.** `page.rs` stamps `style.css`/`app.js`
+  with `?v=<content hash>` and every page/asset goes out with `Cache-Control:
   no-cache`. Without that, browsers cached the assets heuristically for hours:
   a new tab (Chrome) or a re-entered URL (Safari) kept the old CSS after an
   update, so a merged UI fix looked like it had not worked. A tab left open
   across a server restart only reconnects its websocket, so it compares the
   frontend version it was served with (`<meta name="funkuino-frontend">`,
-  the mtimes of index.html/style.css/app.js) with `/api/state` → `frontend`
+  a hash of index.html/style.css/app.js) with `/api/state` → `frontend`
   and reloads itself on a mismatch — unless something a reload would lose is
   open (typed message or URL, a print selection, edited settings, a question
   card half answered, a print service's open consent dialog). Then a banner
   holds the reload until that is done. Such state goes into `unsavedWork()` in app.js, the one place that decides.
-- Server binds 127.0.0.1 only; non-GET requests and the websocket require a
-  localhost `Host`/`Origin` (CSRF guard for a localhost tool).
+- Server binds 127.0.0.1 only; every request needs a localhost `Host` (DNS
+  rebinding would let a website read the library and the agent's sessions), and
+  non-GET requests and the websocket our own `Origin` (CSRF guard for a localhost
+  tool). A broken JSON body is refused, not read as empty: without its `dryRun` a
+  preview would become a real sync.
+- **Locks in Studio.** `card_turn` is held by whatever changes the card table,
+  from the change to telling the boxes; `settings_turn` from reading the settings
+  to writing them; `Jobs` reserves the active box, so a sync and a switch of boxes
+  exclude each other. A changed card table replaces the live one only once saved.
 - A trivial agent turn costs ~$0.27 of subscription quota (the claude_code
   system preset + this CLAUDE.md ride along on every session) — fine for intake
   runs, just don't treat the Agent tab as a free chat window.
 
-**Looking at the UI without a browser**: `.venv/bin/python dev/shot.py
+**Looking at the UI without a browser**: `cargo run -p funkuino-dev -- shot
 [bibliothek|agent|sync|karten…]` starts a Studio against a throwaway library
 (seeded with one song, one Hörspiel and one album), drives headless Chrome over
 CDP, and writes PNGs to `dev/shots/`. `--no-ffmpeg` hides ffmpeg from the child
@@ -736,8 +742,7 @@ with the URL printed. It holds **one** browser open and clicks the tabs, rather
 than calling `chrome --headless --screenshot` per view: that one-shot form
 writes its file and then often fails to exit (a loop over views wedges on the
 second), and it can only ever reach the landing view, since Studio's tabs are
-JS with no URL routing. Needs no new dependency — websocket-client is already
-there for the device websocket.
+JS with no URL routing.
 
 ## Device HTTP API (what we use)
 
@@ -781,7 +786,7 @@ here have **no** `/SD-Card` prefix (that prefix only exists over FTP).
 
 - **mDNS is slow.** Each new TCP connection to `espuino.local` costs ~5 s of name
   resolution on macOS, and the server sends `Connection: close`. The client
-  resolves the host to an IP **once** (`ESPuino._resolve`) → ~0.03 s per request.
+  resolves the host to an IP **once** (`device::resolve_address`) → ~0.03 s per request.
   Symptom if you regress: everything takes ~5 s per call.
 - **PN5180 loses a resting card briefly during playback** (observed: bursts,
   every few s to tens of s; album restarts, or short pauses with
@@ -875,7 +880,7 @@ here have **no** `/SD-Card` prefix (that prefix only exists over FTP).
 - Restarting drops the connection and takes ~10–20 s (Wi-Fi reconnect) to come
   back; FTP is off again afterwards.
 - **Unicode NFC vs NFD.** macOS gives local filenames in decomposed form (NFD);
-  the device stores them composed (NFC). `join_remote` normalises every remote
+  the device stores them composed (NFC). `files::join_remote` normalises every remote
   path to NFC so accented names match (else every "Frühling"/"schönsten" file
   looks missing). Files uploaded to the device by *other* tools in NFD can leave
   a second, byte-distinct folder that looks identical in the web UI (we saw an
@@ -886,38 +891,24 @@ here have **no** `/SD-Card` prefix (that prefix only exists over FTP).
 - The web UI's file tree caches; after cleaning up on the device, reload it or it
   shows stale duplicates.
 
-## Python package (the wheel)
+## The wheel
 
-The distribution for Linux (and, without the shell wrappers, Windows). Built
-with hatchling; `python -m build --wheel` produces it.
+The distribution for Linux, published on PyPI as **funkuino**, so the documented
+install is `pipx install funkuino`. It holds the compiled binary and no Python
+code: maturin (`bindings = "bin"` in `pyproject.toml`) wraps it. We kept PyPI
+because that one command works alike everywhere and brings yt-dlp along as a
+dependency; pipx puts it next to our binary, where `ytdlp.rs` looks first.
 
-Published on PyPI as **funkuino**, so the documented install is
-`pipx install funkuino` (see *Releasing* for how it gets there). The README is
-the long description, which is why its links and images are absolute URLs:
-relative ones resolve against the repository and break on PyPI.
-
-- **`scripts/` installs as the package `funkuino`** (`sources = {"scripts" =
-  "funkuino"}`), but **nothing imports it as a package**. The console script is
-  `funkuino.cli:main`, and `cli.main` puts its own directory on `sys.path` so
-  the flat `import espuino` style keeps working everywhere. That is deliberate,
-  not laziness: `espuino` loaded both flat *and* as `funkuino.espuino` would be
-  two module objects with two DATA_ROOTs and two sets of manifest state — and
-  the sync manifest is precisely the thing that must not exist twice. It also
-  means extensions (which `import espuino`) work unchanged in an install.
-- **One dependency list.** `hatch_build.py` is an in-tree metadata hook that
-  reads `requirements.txt`, so the wheel and the documented venv flow (and
-  `mac/runtime.py`, which pours the same file into the embedded interpreter)
-  cannot drift apart. An in-tree hook keeps hatchling the only build
-  requirement.
-- **One version**: `pyproject.toml` owns it and `mac/Makefile` derives `VERSION`
-  from it, so a release cannot ship a DMG and a wheel that disagree.
-- **Assets are found relative to the module**, not to the code root
-  (`studio.WEB_DIR`): installed, there is no `scripts/` below the root.
-- **Floor is Python 3.10** (verified by installing and running the wheel on
-  3.10) — that covers Ubuntu 22.04; the macOS bundle ships 3.13.
-- Not covered by the wheel: the `./sync`-style wrappers (shell scripts, checkout
-  convenience) and ffmpeg, which the user installs — see the ffmpeg note under
-  *Layout*.
+- **One wheel per platform**, unlike the Python version's single one: build Linux
+  x86_64 and aarch64 plus macOS arm64 (see *Releasing*). Where no wheel fits, pip
+  builds from the sdist and needs a Rust toolchain.
+- **What the sdist holds is the `include` list in `Cargo.toml`**, spelled out and
+  anchored. Without it, build output under `mac/build/` went in.
+- The README is the long description, which is why its links and images are
+  absolute URLs: relative ones break on PyPI.
+- ffmpeg is the user's to install — see the ffmpeg note under *Layout*.
+- **Windows** type-checks (`cargo check --target x86_64-pc-windows-msvc`) but has
+  never been run; WSL is the documented way.
 
 ## macOS app (`mac/`)
 
@@ -928,10 +919,15 @@ and yt-dlp must stay updatable, which App Store rules forbid).
 ```
 mac/Funkuino/FunkuinoApp.swift   # the whole shell: window, server child, drag, reload
 mac/Makefile                     # build, sign, notarise, DMG — `make release`
-mac/runtime.py                   # assembles the embedded Python runtime
-mac/plist.py                     # generates Info.plist
-mac/icon.py                      # renders the icon from the wordmark's wave motif
+mac/Info.plist.in                # template; the Makefile fills in name and version
+mac/ffmpeg.sh                    # builds the ffmpeg in the bundle
+mac/ytdlp.sh                     # fetches the yt-dlp in the bundle (pinned)
 ```
+
+The icon is drawn by `funkuino-dev icon` from the wordmark's wave motif. Everything
+the shell starts sits in `Contents/Resources/bin`: `funkuino`, `ffmpeg`,
+`ffprobe`, and `yt-dlp` with its `_internal/`. That folder goes first on the
+child's PATH, ahead of any Homebrew copy.
 
 - **The shell holds no logic.** It starts `funkuino studio` on a free localhost
   port as a child process and shows it in a WKWebView once it answers, so the
@@ -939,63 +935,63 @@ mac/icon.py                      # renders the icon from the wordmark's wave mot
   no native title bar (it would repeat the wordmark), the header doubles as the
   title bar and reports drags via `?shell=mac` — see *Commands* in style.css.
 - **Never let the server outlive the app**: the shell handles SIGTERM/SIGINT,
-  and `FUNKUINO_EXIT_WITH_PARENT` makes studio.py exit when its parent
+  and `FUNKUINO_EXIT_WITH_PARENT` makes the server exit when its parent
   disappears (covers a crash or a force-quit). An orphan keeps the port and the
   device websocket.
-- **Embedded runtime** (`mac/runtime.py`, ~150 MB): a pinned
-  python-build-standalone release, verified against the release's SHA256SUMS,
-  plus `requirements.txt`. It drops the Claude Code CLI that claude-agent-sdk
-  ships (245 MB — the SDK falls back to the user's own installation, which is
-  the deliberate design: the agent is optional and its CLI is the user's to
-  install). Kept across `make clean`; `make distclean` removes it.
-- **ffmpeg is built from source** (`mac/ffmpeg.py`, ~8 MB, ffmpeg 7.1.1 +
+- **yt-dlp is the project's own macOS build** (`mac/ytdlp.sh`), pinned by version
+  and checksum. **Bump it for every release**: sites change and an old yt-dlp
+  stops working. The script drops duplicate copies of `Python.framework`, which
+  codesign rejects because the archive lost their symlinks, and thins the
+  binaries to this architecture. The Claude Code CLI is *not* in the bundle: the
+  agent is optional and its CLI is the user's to install.
+- **ffmpeg is built from source** (`mac/ffmpeg.sh`, ~10 MB, ffmpeg 7.1.1 +
   libmp3lame, both pinned by checksum): there is no official macOS binary, and
   Homebrew's is dynamically linked against 25 libraries (57 MB) and configured
   `--enable-gpl`. Ours is static, links only system frameworks, stays LGPL, and
-  enables exactly what prepare.py and yt-dlp call — **no network support**,
-  since yt-dlp downloads by itself and hands over local files. The bundle's
-  copy goes first on the child's PATH, ahead of any Homebrew build. Verified
+  enables exactly what prepare.rs and yt-dlp call — **no network support**,
+  since yt-dlp downloads by itself and hands over local files. Verified
   against Homebrew's on the real pipelines (cover extract/embed/scale, concat
   with `-c copy`, the spoken intro, m4a and webm/opus decode).
   **Thumbnails need the `webp` and `png` decoders** (YouTube serves WebP):
   0.2.0 shipped without both — `png` needs zlib, which `--disable-autodetect`
   hides, and configure drops a component with a missing dependency *without
   failing* — so every download in the app lost its card cover while checkouts
-  (Homebrew ffmpeg) were fine. Hence `--enable-zlib` and `check_decoders()`,
-  which fails the build when a requested decoder did not make it in. yt-dlp's
+  (Homebrew ffmpeg) were fine. Hence `--enable-zlib` and the check at the
+  end of the script, which fails the build when a requested decoder is missing. yt-dlp's
   `--embed-cover` conversion additionally needs the `mjpeg2jpeg` bsf.
-- **One architecture per build.** pip has to run the interpreter it installs
-  into, so the runtime is single-arch and the shell is built to match — a
-  universal shell would only mean an Intel Mac launches and then fails at the
-  first Python call. An Intel build is the same `make release` on an Intel Mac.
-- **Signing** batches the runtime's hundreds of `.so` files into few codesign
+- **One architecture per build.** ffmpeg is built for the machine it is built
+  on, and shell, program and yt-dlp match it. An Intel build is the same
+  `make release` on an Intel Mac.
+- **Signing** batches yt-dlp's dozens of `.so` files into few codesign
   calls (each invocation costs a timestamp round-trip). The disk image needs
   its own signature *and* notarisation — an unsigned but notarised DMG is
   rejected with "no usable signature". Stapling retries: Apple's ticket service
   lags its own "Accepted" by minutes.
-- **Testing a fresh install**: `--config-dir` / `--data-dir` (see *Code root vs.
-  data root*) point a run at scratch directories. Only a quarantined copy
+- **Testing a fresh install**: `--config-dir` / `--data-dir` (see *Code, data and
+  config folders*) point a run at scratch directories. Only a quarantined copy
   exercises Gatekeeper — plain `cp` does not set the attribute, so nothing is
   checked; `xattr -w com.apple.quarantine "0083;00000000;Safari;" <app>`
   simulates a download.
 
 ## Releasing
 
-Two artifacts, one version: `pyproject.toml` owns it and `mac/Makefile` derives
-`VERSION` from it, so bumping it there is the entire version step.
+One version: `Cargo.toml` owns it, and the wheel and `mac/Makefile` read it from
+there.
 
-1. Bump `version` in `pyproject.toml` and commit. **PyPI versions are
+1. Bump `version` in `Cargo.toml` (and run a `cargo build`, so `Cargo.lock`
+   follows), bump yt-dlp in `mac/ytdlp.sh`, commit. **PyPI versions are
    immutable** — a mistake costs a new number, it can never be overwritten.
-2. Build the wheel in a scratch venv holding `build` and `twine`: they are
-   release tools and deliberately not in `requirements.txt`, which is the
-   runtime list the app's embedded interpreter installs.
-   `python -m build` → `dist/`.
-3. **List the sdist before uploading**: `tar -tzf dist/*.tar.gz`. Hatchling
-   matches include patterns gitignore-style, and unanchored ones once pulled the
-   private overlay checked out beside this repo (`private/scripts/…`,
-   `private/README.md`) into the archive — `.git/info/exclude` does not protect
-   you, hatchling only reads `.gitignore`. The patterns are anchored now, but a
-   publish cannot be taken back, so look at the file list every time.
+2. Build the wheels into `dist/`. macOS and the sdist, in a scratch venv with
+   `maturin` and `twine`: `maturin build --release --sdist --out dist`. Linux,
+   once per architecture (`linux/amd64`, `linux/arm64`; the foreign one is
+   emulated and slow):
+   `docker run --rm --platform linux/amd64 -v "$PWD":/io ghcr.io/pyo3/maturin
+   build --release --out dist`. Its image does not have to know this repo's Rust
+   version, but it must be at least `rust-version` in `Cargo.toml`.
+3. **List the sdist before uploading**: `tar -tzf dist/*.tar.gz`. An earlier
+   packaging setup once pulled the private overlay checked out beside this repo
+   (`private/scripts/…`) into the archive. The `include` list prevents that now,
+   but a publish cannot be taken back, so look at the file list every time.
 4. `twine check --strict dist/*`, then `twine upload dist/*`. TestPyPI is a
    *separate* registry with its own account, and `~/.pypirc` has only `[pypi]`;
    a rehearsal there needs that set up first. Cheaper substitute, and what was
@@ -1008,10 +1004,6 @@ Two artifacts, one version: `pyproject.toml` owns it and `mac/Makefile` derives
    SADILEK (X222MTUFTP)" NOTARY_PROFILE=funkuino`. The profile lives in the
    data-protection keychain, so `security find-generic-password` does not see
    it; `xcrun notarytool history --keychain-profile funkuino` proves it works.
-   `runtime.py` and `ffmpeg.py` run under the `python3` on PATH and need
-   `tarfile`'s `filter=` (3.12+, or a late patch release of older ones), which
-   macOS's own 3.9.6 lacks: with it first on PATH, prefix
-   the call with `PATH=/opt/homebrew/bin:$PATH`.
 6. Attach the DMG(s) to the GitHub release. Then install the *published* wheel
    somewhere clean (`pipx install funkuino` in a container) before announcing
    it — the artifact on PyPI is what users get, not the one in `dist/`.

@@ -1,10 +1,12 @@
 # Local media library — mirrored to the ESPuino, not tracked here (large, private)
 files/
 
-# Python venv & caches
+# Rust build output
+target/
+
+# Left over from when Funkuino was written in Python
 .venv/
 __pycache__/
-*.pyc
 
 # macOS
 .DS_Store
@@ -31,16 +33,14 @@ card-covers/
 # Generated print sheets (local, derived from card-covers)
 print-sheets/
 
-# macOS app build output and the generated icon (mac/icon.py rebuilds it)
+# macOS app build output and the generated icon
 mac/build/
 mac/Funkuino.icns
 
-# Python package build output (python -m build)
+# Built wheels
 dist/
-build/
-*.egg-info/
 
-# Headless screenshots (dev/shot.py output, regenerated on demand)
+# Headless screenshots (`funkuino-dev shot` output, regenerated on demand)
 dev/shots/
 
 # Scratch archives of the checkout (e.g. a tar made to inspect packaging) —

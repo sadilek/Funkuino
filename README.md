@@ -13,7 +13,7 @@ and the same tools as small, sharp command-line programs underneath.
 
 **[Download Funkuino for macOS](https://github.com/sadilek/Funkuino/releases/latest)**
 — a signed, notarised app for Apple Silicon (macOS 14+). It brings its own
-Python and ffmpeg, so there is nothing to install first.
+yt-dlp and ffmpeg, so there is nothing to install first.
 
 ![Funkuino Studio — library view](https://raw.githubusercontent.com/sadilek/Funkuino/main/docs/screenshots/bibliothek.png)
 
@@ -49,8 +49,8 @@ print bar, assign RFID cards straight from the library view.
   become a draft order at Kartenschmiede, a small independent service that
   prints the covers on plastic RFID cards. Studio asks once before the first
   cover leaves your computer, and you review and pay on the service's page.
-- **Embedded Claude agent** (optional, [Claude Agent
-  SDK](https://docs.anthropic.com/en/api/agent-sdk/overview)): paste a URL into
+- **Embedded Claude agent** (optional, runs on your own [Claude
+  Code](https://claude.com/claude-code)): paste a URL into
   the library tab and an agent session handles the intake — probe, classify
   (song/album/audiobook), download with the right flags, verify naming and
   covers, report back — asking *you* whenever a judgment call is needed
@@ -59,9 +59,8 @@ print bar, assign RFID cards straight from the library view.
   in your library and continue its episode numbering, and a conversation
   picks up where it left off after a restart. Permission model: read-only
   tools and the project's own commands are auto-allowed, risky ones always
-  raise an approval card. Needs your own
-  [Claude Code](https://claude.com/claude-code) installation and a subscription
-  token — the Agent tab walks you through both.
+  raise an approval card. It needs the Claude Code installation and a
+  subscription token — the Agent tab walks you through both.
 
 ## The tools underneath
 
@@ -101,18 +100,18 @@ Some sources need handling the shipped `download` does not have, and everyone's
 library has conventions of its own. Both are extendable without touching this
 repository, because both live in *your* library folder:
 
-- **`extensions/<name>.py` becomes `funkuino <name>`.** A script dropped there
-  is run with the project's own modules importable, so it can reuse the
-  download pipeline, the naming rules and the device client. The one that grew
-  this mechanism reconstructs complete audiobook series from a YouTube Music
-  "Topic" channel, where the shipped downloader only sees a jumble of chapter
-  tracks. An optional `<name>.permissions.json` (`{"allow": [...], "ask": [...]}`)
-  declares how the embedded agent may call it — an extension that declares
-  nothing simply needs your approval every time.
-- **`extensions/card_backends/<name>.py` adds a print medium** to
+- **`extensions/<name>` becomes `funkuino <name>`.** Any executable will do, and
+  a `.py` file is run with your `python3`. It finds `funkuino` on its PATH and
+  does its work by calling it: `funkuino download --audiobook --series … --number
+  … --title … <url> <url> …`, for instance, merges a hand-picked list of tracks
+  into one episode. An optional `<name>.permissions.json` (`{"allow": [...],
+  "ask": [...]}`) declares how the embedded agent may call it; without one, each
+  call is judged by Claude Code's own safety check.
+- **A program in `extensions/card_backends/` adds a print medium** to
   `funkuino cards --backend` and to Studio's printer choice, next to the A4
-  sheet and Kartenschmiede. The contract is in
-  `scripts/card_backends/__init__.py`.
+  sheet and Kartenschmiede. It speaks JSON over stdin and stdout; the protocol
+  is described in
+  [`src/backends/plugin.rs`](https://github.com/sadilek/Funkuino/blob/main/src/backends/plugin.rs).
 - **`CLAUDE.md` in your library folder teaches the agent your conventions.**
   It is loaded into every agent session on top of the project's own
   instructions: how you want a particular series named, that a certain source
@@ -126,7 +125,7 @@ Download the DMG from
 to Applications, start it. On first launch it asks for two things: where your
 library should live (a normal folder — put it on an external disk if you like)
 and your ESPuino's name or IP. Nothing else to install: the app carries its own
-Python runtime and a purpose-built ffmpeg.
+yt-dlp and a purpose-built ffmpeg.
 
 ![First launch](https://raw.githubusercontent.com/sadilek/Funkuino/main/docs/screenshots/einrichtung.png)
 
@@ -135,16 +134,16 @@ Python runtime and a purpose-built ffmpeg.
 - **The interface is German only.** The tools, the code and this documentation
   are English, but every label and message a user sees is German. Translations
   would be welcome.
-- **The app is Apple Silicon only** (macOS 14+). The bundled Python is
-  single-architecture, so an Intel build has to be built on an Intel Mac —
+- **The app is Apple Silicon only** (macOS 14+). The bundled ffmpeg is
+  built for one architecture, so an Intel build has to be built on an Intel Mac —
   possible (`make release` in `mac/`), just not something I can produce here.
   On Linux, install it with pipx instead (below); there the same Studio runs in
   your browser.
 
 ### Linux (and Windows via WSL)
 
-There is no app bundle outside macOS, but Studio and every command are plain
-Python and run anywhere:
+There is no app bundle outside macOS, but Studio and every command are one
+program that runs there too:
 
 ```bash
 pipx install funkuino
@@ -163,9 +162,7 @@ follows the platform: `$XDG_CONFIG_HOME/funkuino` on Linux,
 Two things differ from macOS: the spoken intro in front of merged audiobooks
 uses macOS' `say` and is skipped elsewhere (the merge itself runs normally), and
 a finished print sheet is not opened for you — it is written to
-`print-sheets/`. Windows currently needs WSL, since the `./sync`-style wrappers
-are shell scripts; the `funkuino …` commands themselves do not depend on a
-shell.
+`print-sheets/`. On Windows use WSL; running natively is untested.
 
 ### From source
 
@@ -175,9 +172,8 @@ developed:
 ```bash
 git clone https://github.com/sadilek/Funkuino.git
 cd Funkuino
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
-./sync --dry-run        # see what would be uploaded (files/ -> device)
+./sync --dry-run        # builds on the first run; see what would be uploaded (files/ -> device)
 ./cards                 # lay out new cover images as a printable PDF
 ./studio                # open the dashboard at http://127.0.0.1:8800
 ```
@@ -186,7 +182,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 `./download`, … wrappers in the root are one-liners onto it. A checkout keeps
 its library in the checkout, so cloning and running changes nothing outside it.
 
-Requirements for the source route: Python ≥ 3.10 and **ffmpeg** on PATH.
+Requirements for the source route: [Rust](https://rustup.rs) (1.89 or newer),
+**ffmpeg** and **yt-dlp** on PATH.
 
 Configuration: CLI flags > `ESPUINO_*` env vars > the settings saved in
 Studio's settings dialog > defaults (`ESPUINO_HOST`, `ESPUINO_LOCAL_DIR`,
