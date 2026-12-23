@@ -4,7 +4,7 @@ members = ["dev"]
 [package]
 name = "funkuino"
 # The one version: the wheel (maturin) and the macOS app (mac/Makefile) read it.
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Manage an ESPuino kids' audio player: library mirroring, printable RFID cards, and a local web dashboard"
